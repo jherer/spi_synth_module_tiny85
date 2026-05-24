@@ -1,0 +1,221 @@
+/**
+ * @file app.c
+ * @brief Template for app source files
+ *
+ * This module provides the boilerplate code to implement the functions specified in the app.h header
+ *
+ * @author Joshua Herer
+ * @date January 19, 2026
+ * @version 1.0
+ */
+
+#include "commands.h"
+#include "synth.h"
+#include "theory.h"
+#include <app/app.h>
+#include <drivers/gpio_driver.h>
+#include <drivers/pcint_driver.h>
+#include <drivers/spi_peripheral_driver.h>
+#include <platform/debug.h>
+
+// Add state variables in this struct
+typedef struct {
+    gpio_t miso;
+    gpio_t mosi;
+    gpio_t clk;
+    gpio_t cs;
+    gpio_t pwm_out;
+    volatile uint8_t latest_cmd_byte;
+    volatile uint8_t latest_param_high_byte;
+    volatile byte_count_t byte_count;
+
+    volatile bool spi_isr_enabled;
+    volatile bool last_cs;
+} app_state_t;
+
+static app_state_t state = {0}; // Zero-initialize the state struct
+
+// Possible responses to transmit from this peripheral
+#define RESPONSE_RECV_CMD 0x03
+#define RESPONSE_RECV_PARAM_HIGH 0x05
+#define RESPONSE_VALID 0x09
+#define RESPONSE_CMD_INVALID 0x0c
+#define RESPONSE_PARAM_INVALID 0x0e
+#define RESPONSE_BYTE_DESYNC 0x01
+
+uint8_t error_to_tx(error_code_t err) {
+    if (err != ERROR_OK) {
+        // If error, return it as a response at the end of command
+        return err;
+    } else {
+        // Return valid response if no error
+        // Since ERROR_OK is 0x00, this can lead to assuming no error when wire is disconnected
+        // It is better to return nonzero value
+        return RESPONSE_VALID;
+    }
+}
+
+uint8_t process_waveform_cmd(uint8_t cmd, uint16_t param) {
+    uint8_t high_byte = (param & 0xff00) >> 8;
+    uint8_t low_byte = (param & 0x00ff);
+    waveform_t waveform = WAVEFORM_INVALID;
+
+    switch (low_byte) {
+    case 0x33:
+        waveform = WAVEFORM_TRI;
+        break;
+    case 0x55:
+        waveform = WAVEFORM_SINE;
+        break;
+    case 0x99:
+        waveform = WAVEFORM_SAW;
+        break;
+    case 0xcc:
+        waveform = WAVEFORM_SQUARE;
+        break;
+    default:
+        return RESPONSE_PARAM_INVALID;
+    }
+    error_code_t err = ERROR_OK;
+    switch (high_byte) {
+    case 0x33:
+        return error_to_tx(synth_set_waveform(0, waveform));
+    case 0x55:
+        return error_to_tx(synth_set_waveform(1, waveform));
+    case 0x99:
+        return error_to_tx(synth_set_waveform(2, waveform));
+    case 0xcc:
+        return error_to_tx(synth_set_waveform(3, waveform));
+
+    case 0xee: // set ALL waveforms at once
+        err = synth_set_waveform(0, waveform);
+        if (err != ERROR_OK) return error_to_tx(err);
+
+        err = synth_set_waveform(1, waveform);
+        if (err != ERROR_OK) return error_to_tx(err);
+
+        err = synth_set_waveform(2, waveform);
+        if (err != ERROR_OK) return error_to_tx(err);
+
+        return error_to_tx(synth_set_waveform(3, waveform));
+    default:
+        return RESPONSE_PARAM_INVALID;
+    }
+}
+
+uint8_t process_note_freq_cmd(uint8_t cmd, uint16_t param, uint8_t note_index) {
+    switch (note_index) {
+    case 0:
+        return error_to_tx(synth_set_jump(0, param));
+    case 1:
+        return error_to_tx(synth_set_jump(1, param));
+    case 2:
+        return error_to_tx(synth_set_jump(2, param));
+    case 3:
+        return error_to_tx(synth_set_jump(3, param));
+    default:
+        return RESPONSE_CMD_INVALID;
+    }
+}
+
+uint8_t process_command(uint8_t cmd, uint16_t param) {
+    switch (cmd) {
+    case CMD_IDLE:
+        return RESPONSE_VALID;
+    case CMD_SLEEP:
+        return RESPONSE_VALID;
+    case CMD_SYNTH_ENABLE:
+        return error_to_tx(synth_enable());
+    case CMD_SYNTH_DISABLE:
+        return error_to_tx(synth_disable());
+    case CMD_PWM_FREQ_DIV:
+        return RESPONSE_VALID;
+    case CMD_WAVEFORM:
+        return process_waveform_cmd(cmd, param);
+    case CMD_NOTE_0_FREQ:
+        return process_note_freq_cmd(cmd, param, 0);
+    case CMD_NOTE_1_FREQ:
+        return process_note_freq_cmd(cmd, param, 1);
+    case CMD_NOTE_2_FREQ:
+        return process_note_freq_cmd(cmd, param, 2);
+    case CMD_NOTE_3_FREQ:
+        return process_note_freq_cmd(cmd, param, 3);
+    default:
+        return RESPONSE_CMD_INVALID;
+    }
+}
+
+uint8_t process_spi(uint8_t rx) {
+    uint16_t param = 0x00;
+    switch (state.byte_count) {
+    case BYTE_CMD:
+        state.latest_cmd_byte = rx;
+        state.byte_count = BYTE_PARAM_HIGH;
+        return RESPONSE_RECV_CMD;
+    case BYTE_PARAM_HIGH:
+        state.latest_param_high_byte = rx;
+        state.byte_count = BYTE_PARAM_LOW;
+        return RESPONSE_RECV_PARAM_HIGH;
+    case BYTE_PARAM_LOW:
+        param = (state.latest_param_high_byte << 8) | rx;
+        state.byte_count = BYTE_CMD; // Go back to start of byte count (start with command)
+        return process_command(state.latest_cmd_byte, param);
+    default:
+        return RESPONSE_BYTE_DESYNC;
+    }
+    return 0xA5;
+}
+
+#define CS_PIN GPIO_B3
+
+void cs_callback() {
+    // Clear counter on falling edge of CS
+    bool cs = gpio_read(&state.cs);
+    if (!cs && state.last_cs) {
+        // Falling edge
+        if (!state.spi_isr_enabled) {
+            // gpio_toggle(&state.pwm_out);
+            state.spi_isr_enabled = true;
+            spi_peripheral_enable_interrupt();
+        }
+        spi_peripheral_clear();
+    }
+    if (cs && !state.last_cs) {
+        // Rising edge
+        spi_peripheral_clear();
+    }
+    state.last_cs = cs;
+}
+
+error_code_t app_init(void) {
+    // Configure drivers and services here
+    DEBUG_PRINTLN("SYNTH", DEBUG_LAYER_APP);
+    state.last_cs = true;
+    ASSERT_OK(gpio_create(&state.mosi, GPIO_B0, GPIO_MODE_INPUT));
+    ASSERT_OK(gpio_create(&state.miso, GPIO_B1, GPIO_MODE_OUTPUT));
+    ASSERT_OK(gpio_create(&state.clk, GPIO_B2, GPIO_MODE_INPUT));
+    ASSERT_OK(gpio_create(&state.cs, CS_PIN, GPIO_MODE_INPUT_PULLUP));
+    ASSERT_OK(synth_init());
+    ASSERT_OK(spi_peripheral_init(SPI_SAMPLE_EDGE_FALLING));
+    ASSERT_OK(spi_peripheral_set_process_callback(process_spi));
+    ASSERT_OK(spi_peripheral_enable_interrupt());
+
+    ASSERT_OK(pcint_init());
+    ASSERT_OK(pcint_set_callback(cs_callback));
+    ASSERT_OK(pcint_enable_pin(CS_PIN));
+    ASSERT_OK(pcint_enable_interrupts());
+
+    // ASSERT_OK(synth_enable());
+    ASSERT_OK(synth_set_waveform(0, WAVEFORM_TRI));
+    ASSERT_OK(synth_set_jump(0, 440));
+    ASSERT_OK(synth_set_jump(1, 880));
+    ASSERT_OK(synth_set_jump(2, 1320));
+    ASSERT_OK(synth_set_jump(3, 1100));
+    interrupt_enable();
+    return ERROR_OK;
+}
+
+error_code_t app_run(void) {
+    // Run the main loop of the program here
+    return ERROR_OK;
+}

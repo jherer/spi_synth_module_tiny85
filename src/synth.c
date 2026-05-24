@@ -1,0 +1,171 @@
+#include "synth.h"
+#include <app/assert.h>
+#include <drivers/gpio_driver.h>
+#include <drivers/interrupt_driver.h>
+#include <drivers/timer0_driver.h>
+#include <drivers/timer1_driver.h>
+
+#define SYNTH_PWM_CHANNEL TIMER1_PWM_CHANNEL_B
+
+// Phase accumulator: keeps track of the phase of a wave
+// Array keeps track of multiple independent waves (up to MAX_FREQS)
+volatile uint16_t phase_accumulator[MAX_FREQS] = {0};
+
+// Jump: How far to increment the corresponding phase accumulator
+// Because of the ISR settings, jump should approximately equal frequency
+volatile uint32_t jump[MAX_FREQS] = {0};
+
+gpio_t pin_pwm;
+
+volatile waveform_t waveforms[MAX_FREQS] = {0};
+
+error_code_t synth_init(void) {
+    ASSERT_OK(timer0_init(TIMER0_MODE_CTC));
+    ASSERT_OK(timer1_init(TIMER1_MODE_PWM_VARIABLE_TOP));
+    ASSERT_OK(timer0_set_top(121));
+    ASSERT_OK(timer1_set_top(255));
+    ASSERT_OK(timer1_pwm_attach(SYNTH_PWM_CHANNEL));
+    ASSERT_OK(timer0_set_callback(TIMER0_EVENT_COMPA, synth_isr_callback));
+    ASSERT_OK(gpio_create(&pin_pwm, GPIO_B4, GPIO_MODE_INPUT));
+    return ERROR_OK;
+}
+
+error_code_t synth_enable(void) {
+    ASSERT_OK(timer1_start_clock(TIMER1_CLOCK_PLL_64));
+    ASSERT_OK(timer1_pwm_set_duty(TIMER1_PWM_CHANNEL_B, 0));
+    ASSERT_OK(timer0_start_clock(TIMER0_CLOCK_8));
+    ASSERT_OK(timer0_enable_callback(TIMER0_EVENT_COMPA, true));
+    ASSERT_OK(gpio_set_mode(&pin_pwm, GPIO_MODE_OUTPUT));
+    return ERROR_OK;
+}
+
+error_code_t synth_disable(void) {
+    ASSERT_OK(timer0_enable_callback(TIMER0_EVENT_COMPA, false));
+    ASSERT_OK(timer0_start_clock(TIMER0_CLOCK_OFF));
+    ASSERT_OK(timer1_start_clock(TIMER1_CLOCK_OFF));
+    ASSERT_OK(gpio_set_mode(&pin_pwm, GPIO_MODE_INPUT));
+    return ERROR_OK;
+}
+
+// Change the jump for a given phase accumulator
+error_code_t synth_set_jump(uint8_t index, uint32_t new_jump) {
+    if ((unsigned)index >= MAX_FREQS) {
+        return ERROR_SYNTH_BAD_INDEX;
+    }
+    jump[index] = new_jump;
+    return ERROR_OK;
+}
+
+error_code_t synth_set_waveform(uint8_t index, waveform_t new_waveform) {
+    if ((unsigned)index >= MAX_FREQS) {
+        return ERROR_SYNTH_BAD_INDEX;
+    }
+    if ((unsigned)new_waveform >= WAVEFORM_NUM_WAVEFORMS) {
+        return ERROR_SYNTH_BAD_WAVEFORM;
+    }
+    waveforms[index] = new_waveform;
+    return ERROR_OK;
+}
+
+// Internal helpers for turning phase into wave value
+
+static inline uint8_t _square(uint16_t accum) {
+    // Top bit alternates between 0 and 1
+    if (accum > 0x7fff) {
+        return 255;
+    } else {
+        return 0;
+    }
+}
+
+static inline uint8_t _sawtooth(uint16_t accum) {
+    return (accum >> 8); // Top byte counts from 0-255
+}
+
+static inline uint8_t _triangle(uint16_t accum) {
+    bool top_bit = accum >> 15;
+    if (top_bit == 0) {
+        return (accum >> 7);         // First half: count up from 0-255
+    } else {                         // sdfd
+        return (511 - (accum >> 7)); // Second half: count down from 255-0
+    }
+}
+
+#include "sine_lut.h"
+static inline uint8_t _sine(uint16_t accum) {
+    return (SINE_LUT[accum >> 9]); // read from sine lookup table
+}
+
+void synth_isr_callback(void) {
+    interrupt_enable();
+    uint16_t pwm_value = 0;
+    for (int i = 0; i < MAX_FREQS; i++) {
+        switch (waveforms[i]) {
+        case WAVEFORM_OFF:
+            // Don't add anything to phase accumulator
+            phase_accumulator[i] += jump[i];
+            break;
+        case WAVEFORM_TRI:
+            pwm_value += _triangle(phase_accumulator[i]);
+            phase_accumulator[i] += jump[i];
+            break;
+        case WAVEFORM_SINE:
+            pwm_value += _sine(phase_accumulator[i]);
+            phase_accumulator[i] += jump[i];
+            break;
+        case WAVEFORM_SAW:
+            pwm_value += _sawtooth(phase_accumulator[i]);
+            phase_accumulator[i] += jump[i];
+            break;
+        case WAVEFORM_SQUARE:
+            pwm_value += _square(phase_accumulator[i]);
+            phase_accumulator[i] += jump[i];
+            break;
+        default:
+            break;
+        }
+    }
+    pwm_value = pwm_value >> 2;
+    timer1_pwm_set_duty(SYNTH_PWM_CHANNEL, (uint8_t)pwm_value);
+}
+
+/*
+void synth_isr_callback(void)
+{
+    uint16_t pwm_value = 0;
+    switch (waveform)
+    {
+    case WAVEFORM_TRI:
+        for (int i = 0; i < MAX_FREQS; i++)
+        {
+            pwm_value += _triangle(phase_accumulator[i]);
+            phase_accumulator[i] += jump[i];
+        }
+        break;
+    case WAVEFORM_SINE:
+        for (int i = 0; i < MAX_FREQS; i++)
+        {
+            pwm_value += _sine(phase_accumulator[i]);
+            phase_accumulator[i] += jump[i];
+        }
+        break;
+    case WAVEFORM_SAW:
+        for (int i = 0; i < MAX_FREQS; i++)
+        {
+            pwm_value += _sawtooth(phase_accumulator[i]);
+            phase_accumulator[i] += jump[i];
+        }
+        break;
+    case WAVEFORM_SQUARE:
+        for (int i = 0; i < MAX_FREQS; i++)
+        {
+            pwm_value += _square(phase_accumulator[i]);
+            phase_accumulator[i] += jump[i];
+        }
+        break;
+    default:
+        break;
+    }
+    pwm_value = pwm_value >> 2;
+    timer1_pwm_set_duty(SYNTH_PWM_CHANNEL, (uint8_t)pwm_value);
+}*/

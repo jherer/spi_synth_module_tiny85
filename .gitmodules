@@ -1,0 +1,3 @@
+[submodule "lib/attiny85_hal_lib"]
+	path = framework/attiny85_hal_lib
+	url = https://github.com/jherer/ATtiny85_HAL_Library

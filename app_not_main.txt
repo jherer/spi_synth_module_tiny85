@@ -1,0 +1,273 @@
+/**
+ * @file app.c
+ * @brief Template for app source files
+ *
+ * This module provides the boilerplate code to implement the functions specified in the app.h header
+ *
+ * @author Joshua Herer
+ * @date January 19, 2026
+ * @version 1.0
+ */
+
+#include "commands.h"
+#include "synth.h"
+#include "theory.h"
+#include <app/app.h>
+#include <drivers/gpio_driver.h>
+#include <drivers/pcint_driver.h>
+#include <drivers/spi_peripheral_driver.h>
+#include <platform/debug.h>
+
+// Add state variables in this struct
+typedef struct {
+    gpio_t miso;
+    gpio_t mosi;
+    gpio_t clk;
+    gpio_t cs;
+    gpio_t pwm_out;
+    volatile uint8_t latest_cmd_byte;
+    volatile spi_statemachine_t spi_state;
+
+    volatile int8_t note_steps[4];
+    volatile int8_t octave_offset;
+    volatile uint8_t key;
+
+    volatile bool spi_isr_enabled;
+    volatile bool last_cs;
+} app_state_t;
+
+static app_state_t state = {0}; // Zero-initialize the state struct
+
+bool is_command_valid(uint8_t cmd) {
+    return true;
+}
+
+uint8_t process_wave(uint8_t index, uint8_t param) {
+    if (param == SPI_WAVE_OFF) {
+        return synth_set_waveform(index, WAVEFORM_OFF);
+    } else if (param == SPI_WAVE_SINE) {
+        return synth_set_waveform(index, WAVEFORM_SINE);
+    } else if (param == SPI_WAVE_SAW) {
+        return synth_set_waveform(index, WAVEFORM_SAW);
+    } else if (param == SPI_WAVE_TRI) {
+        return synth_set_waveform(index, WAVEFORM_TRI);
+    } else if (param == SPI_WAVE_SQUARE) {
+        return synth_set_waveform(index, WAVEFORM_SQUARE);
+    }
+    return RESPONSE_PARAM_BAD;
+}
+
+uint8_t update_freq(uint8_t index) {
+    return synth_set_jump(index, step_to_freq(state.note_steps[index], state.key, state.octave_offset));
+}
+
+uint8_t process_param(uint8_t cmd, uint8_t param) {
+    uint8_t err = 0;
+
+    switch (cmd) {
+    case CMD_IDLE:
+        return RESPONSE_PARAM_OK;
+    case CMD_SLEEP:
+        return RESPONSE_PARAM_OK;
+
+    case CMD_SYNTH_ENABLE:
+        if (param == SPI_TRUE) {
+            return synth_enable();
+        } else if (param == SPI_FALSE) {
+            return synth_disable();
+        }
+        return RESPONSE_PARAM_BAD;
+
+    case CMD_KEY:
+        if (param >= 0 && param < 12) {
+            state.key = param;
+            return RESPONSE_PARAM_OK;
+        }
+        return RESPONSE_PARAM_BAD;
+
+    case CMD_OCTAVE_OFFSET:
+        state.octave_offset = param;
+        err = update_freq(0);
+        if (err != ERROR_OK) return err;
+        err = update_freq(1);
+        if (err != ERROR_OK) return err;
+        err = update_freq(2);
+        if (err != ERROR_OK) return err;
+        err = update_freq(3);
+        if (err != ERROR_OK) return err;
+        return RESPONSE_PARAM_OK;
+
+    case CMD_WAVE_ALL:
+        err = process_wave(0, param);
+        if (err != ERROR_OK) return err;
+        err = process_wave(1, param);
+        if (err != ERROR_OK) return err;
+        err = process_wave(2, param);
+        if (err != ERROR_OK) return err;
+        err = process_wave(3, param);
+        if (err != ERROR_OK) return err;
+        return RESPONSE_PARAM_OK;
+
+    case CMD_WAVE0:
+        return process_wave(0, param);
+    case CMD_WAVE1:
+        return process_wave(1, param);
+    case CMD_WAVE2:
+        return process_wave(2, param);
+    case CMD_WAVE3:
+        return process_wave(3, param);
+
+    case CMD_STEP0:
+        state.note_steps[0] = param;
+        return update_freq(0);
+    case CMD_STEP1:
+        state.note_steps[1] = param;
+        return update_freq(1);
+    case CMD_STEP2:
+        state.note_steps[2] = param;
+        return update_freq(2);
+    case CMD_STEP3:
+        state.note_steps[3] = param;
+        return update_freq(3);
+
+    case CMD_MIDI_NUM0:
+        state.note_steps[0] = ((int8_t)param) - 69;
+        state.key = 0;
+        state.octave_offset = 4;
+        return update_freq(0);
+    case CMD_MIDI_NUM1:
+        state.note_steps[1] = ((int8_t)param) - 69;
+        state.key = 0;
+        state.octave_offset = 4;
+        return update_freq(1);
+    case CMD_MIDI_NUM2:
+        state.note_steps[2] = ((int8_t)param) - 69;
+        state.key = 0;
+        state.octave_offset = 4;
+        return update_freq(2);
+    case CMD_MIDI_NUM3:
+        state.note_steps[3] = ((int8_t)param) - 69;
+        state.key = 0;
+        state.octave_offset = 4;
+        return update_freq(3);
+    }
+    return RESPONSE_CMD_NOT_IMPLEMENTED;
+}
+
+uint8_t error_to_tx(error_code_t err) {
+    if (err != ERROR_OK) {
+        // If error, return it as a response at the end of command
+        return err;
+    } else {
+        // Return valid response if no error
+        // Since ERROR_OK is 0x00, this can lead to assuming no error when wire is disconnected
+        // It is better to return nonzero value
+        return RESPONSE_PARAM_OK;
+    }
+}
+
+/*
+A successful set of transactions is 3 bytes
+Peripheral is always one step behind master, so the transmission looks like this:
+    MASTER      PERIPHERAL
+    [cmd]       [dummy]
+    [param]     [ACK]
+    [dummy]     [response/error]
+
+In the case of NACK, only 2 bytes are transacted:
+    MASTER      PERIPHERAL
+    [cmd]       [dummy]
+    [param]     [NACK]
+    ...         ...
+    [new cmd]   [dummy]
+
+*/
+
+uint8_t process_spi(uint8_t rx) {
+    switch (state.spi_state) {
+    case WAIT_CMD:
+        // preload ACK for next transaction
+        state.latest_cmd_byte = rx;
+
+        if (is_command_valid(rx)) {
+            // Preload acknowledgement (ACK) and await next transaction if command valid
+            state.spi_state = WAIT_PARAM;
+            return RESPONSE_ACK;
+
+        } else {
+            // Preload negative acknowledgement (NACK) and await next transactioin
+            state.spi_state = WAIT_NACK;
+            return RESPONSE_NACK;
+        }
+    case WAIT_PARAM:
+        // preload response for next transaction
+        uint8_t response = process_param(state.latest_cmd_byte, rx);
+        state.spi_state = WAIT_RESPONSE;
+        return error_to_tx(response);
+
+    case WAIT_RESPONSE:
+        // master does dummy write to read the peripheral's response
+        state.spi_state = WAIT_CMD;
+        return 0x00; // preload dummy for next command
+
+    case WAIT_NACK:
+        state.spi_state - WAIT_CMD; // after NACK sent, reset to command
+        return 0x00;
+    default:
+        return 0x00;
+    }
+}
+
+#define CS_PIN GPIO_B3
+
+void cs_callback() {
+    // Clear counter on falling edge of CS
+    bool cs = gpio_read(&state.cs);
+    if (!cs && state.last_cs) {
+        // Falling edge
+        if (!state.spi_isr_enabled) {
+            // gpio_toggle(&state.pwm_out);
+            state.spi_isr_enabled = true;
+            spi_peripheral_enable_interrupt();
+        }
+        spi_peripheral_clear();
+    }
+    if (cs && !state.last_cs) {
+        // Rising edge
+        spi_peripheral_clear();
+    }
+    state.last_cs = cs;
+}
+
+error_code_t app_init(void) {
+    // Configure drivers and services here
+    DEBUG_PRINTLN("SYNTH", DEBUG_LAYER_APP);
+    state.last_cs = true;
+    ASSERT_OK(gpio_create(&state.mosi, GPIO_B0, GPIO_MODE_INPUT));
+    ASSERT_OK(gpio_create(&state.miso, GPIO_B1, GPIO_MODE_OUTPUT));
+    ASSERT_OK(gpio_create(&state.clk, GPIO_B2, GPIO_MODE_INPUT));
+    ASSERT_OK(gpio_create(&state.cs, CS_PIN, GPIO_MODE_INPUT_PULLUP));
+    ASSERT_OK(synth_init());
+    ASSERT_OK(spi_peripheral_init(SPI_SAMPLE_EDGE_FALLING));
+    ASSERT_OK(spi_peripheral_set_process_callback(process_spi));
+    ASSERT_OK(spi_peripheral_enable_interrupt());
+
+    ASSERT_OK(pcint_init());
+    ASSERT_OK(pcint_set_callback(cs_callback));
+    ASSERT_OK(pcint_enable_pin(CS_PIN));
+    ASSERT_OK(pcint_enable_interrupts());
+
+    // ASSERT_OK(synth_enable());
+    ASSERT_OK(synth_set_waveform(0, WAVEFORM_TRI));
+    ASSERT_OK(synth_set_jump(0, 440));
+    ASSERT_OK(synth_set_jump(1, 880));
+    ASSERT_OK(synth_set_jump(2, 1320));
+    ASSERT_OK(synth_set_jump(3, 1100));
+    interrupt_enable();
+    return ERROR_OK;
+}
+
+error_code_t app_run(void) {
+    // Run the main loop of the program here
+    return ERROR_OK;
+}

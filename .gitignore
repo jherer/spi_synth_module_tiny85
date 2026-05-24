@@ -1,0 +1,6 @@
+*.d
+*.o
+*.exe
+*.elf
+*.hex
+.vscode/*
