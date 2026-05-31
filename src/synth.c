@@ -8,16 +8,16 @@
 #define SYNTH_PWM_CHANNEL TIMER1_PWM_CHANNEL_B
 
 // Phase accumulator: keeps track of the phase of a wave
-// Array keeps track of multiple independent waves (up to MAX_FREQS)
-volatile uint16_t phase_accumulator[MAX_FREQS] = {0};
+// Array keeps track of multiple independent waves (up to NUM_FREQ_CHANNELS)
+volatile uint16_t phase_accumulator[NUM_FREQ_CHANNELS] = {0};
 
 // Jump: How far to increment the corresponding phase accumulator
 // Because of the ISR settings, jump should approximately equal frequency
-volatile uint32_t jump[MAX_FREQS] = {0};
+volatile uint32_t jump[NUM_FREQ_CHANNELS] = {0};
+volatile waveform_t waveforms[NUM_FREQ_CHANNELS] = {0};
+static volatile uint8_t enable_mask = 0x0F;
 
 gpio_t pin_pwm;
-
-volatile waveform_t waveforms[MAX_FREQS] = {0};
 
 error_code_t synth_init(void) {
     ASSERT_OK(timer0_init(TIMER0_MODE_CTC));
@@ -47,17 +47,33 @@ error_code_t synth_disable(void) {
     return ERROR_OK;
 }
 
+error_code_t synth_channel_enable(uint8_t index) {
+    if ((unsigned)index >= NUM_FREQ_CHANNELS) {
+        return ERROR_SYNTH_BAD_INDEX;
+    }
+    enable_mask |= (1 << index);
+    return ERROR_OK;
+}
+
+error_code_t synth_channel_disable(uint8_t index) {
+    if ((unsigned)index >= NUM_FREQ_CHANNELS) {
+        return ERROR_SYNTH_BAD_INDEX;
+    }
+    enable_mask &= ~(1 << index);
+    return ERROR_OK;
+}
+
 // Change the jump for a given phase accumulator
-error_code_t synth_set_jump(uint8_t index, uint32_t new_jump) {
-    if ((unsigned)index >= MAX_FREQS) {
+error_code_t synth_set_channel_jump(uint8_t index, uint32_t new_jump) {
+    if ((unsigned)index >= NUM_FREQ_CHANNELS) {
         return ERROR_SYNTH_BAD_INDEX;
     }
     jump[index] = new_jump;
     return ERROR_OK;
 }
 
-error_code_t synth_set_waveform(uint8_t index, waveform_t new_waveform) {
-    if ((unsigned)index >= MAX_FREQS) {
+error_code_t synth_set_channel_waveform(uint8_t index, waveform_t new_waveform) {
+    if ((unsigned)index >= NUM_FREQ_CHANNELS) {
         return ERROR_SYNTH_BAD_INDEX;
     }
     if ((unsigned)new_waveform >= WAVEFORM_NUM_WAVEFORMS) {
@@ -99,12 +115,9 @@ static inline uint8_t _sine(uint16_t accum) {
 void synth_isr_callback(void) {
     interrupt_enable();
     uint16_t pwm_value = 0;
-    for (int i = 0; i < MAX_FREQS; i++) {
+    for (int i = 0; i < NUM_FREQ_CHANNELS; i++) {
+        // if (enable_mask & (1 << i)) {
         switch (waveforms[i]) {
-        case WAVEFORM_OFF:
-            // Don't add anything to phase accumulator
-            phase_accumulator[i] += jump[i];
-            break;
         case WAVEFORM_TRI:
             pwm_value += _triangle(phase_accumulator[i]);
             phase_accumulator[i] += jump[i];
@@ -124,6 +137,7 @@ void synth_isr_callback(void) {
         default:
             break;
         }
+        //}
     }
     pwm_value = pwm_value >> 2;
     timer1_pwm_set_duty(SYNTH_PWM_CHANNEL, (uint8_t)pwm_value);
@@ -136,28 +150,28 @@ void synth_isr_callback(void)
     switch (waveform)
     {
     case WAVEFORM_TRI:
-        for (int i = 0; i < MAX_FREQS; i++)
+        for (int i = 0; i < NUM_FREQ_CHANNELS; i++)
         {
             pwm_value += _triangle(phase_accumulator[i]);
             phase_accumulator[i] += jump[i];
         }
         break;
     case WAVEFORM_SINE:
-        for (int i = 0; i < MAX_FREQS; i++)
+        for (int i = 0; i < NUM_FREQ_CHANNELS; i++)
         {
             pwm_value += _sine(phase_accumulator[i]);
             phase_accumulator[i] += jump[i];
         }
         break;
     case WAVEFORM_SAW:
-        for (int i = 0; i < MAX_FREQS; i++)
+        for (int i = 0; i < NUM_FREQ_CHANNELS; i++)
         {
             pwm_value += _sawtooth(phase_accumulator[i]);
             phase_accumulator[i] += jump[i];
         }
         break;
     case WAVEFORM_SQUARE:
-        for (int i = 0; i < MAX_FREQS; i++)
+        for (int i = 0; i < NUM_FREQ_CHANNELS; i++)
         {
             pwm_value += _square(phase_accumulator[i]);
             phase_accumulator[i] += jump[i];

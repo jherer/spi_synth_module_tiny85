@@ -8,7 +8,7 @@
 #define CMD_SYNTH_ENABLE 0x20
 #define CMD_PWM_SPEED 0x21
 #define CMD_KEY 0x22
-#define CMD_OCTAVE_OFFSET 0x23
+#define CMD_OCTAVE 0x23
 
 // WAVE SELECTION
 #define CMD_WAVE_ALL 0x30
@@ -23,12 +23,6 @@
 #define CMD_STEP2 0x42
 #define CMD_STEP3 0x43
 
-// MIDI NOTE NUMBER SELECTION (REGARDLESS OF KEY)
-#define CMD_MIDI_NUM0 0x50
-#define CMD_MIDI_NUM1 0x51
-#define CMD_MIDI_NUM2 0x52
-#define CMD_MIDI_NUM3 0x53
-
 // SPI PERIPHERAL RESPONSES
 #define RESPONSE_ACK 0xAC       // Command OK
 #define RESPONSE_NACK 0xDE      // invalid command, ignore rest of transaction
@@ -42,11 +36,13 @@
 #define SPI_FALSE 0x5A // complement of above
 
 // waveforms
-#define SPI_WAVE_OFF 0xB6
 #define SPI_WAVE_SINE 0xB7
 #define SPI_WAVE_TRI 0xB8
 #define SPI_WAVE_SAW 0xB9
 #define SPI_WAVE_SQUARE 0xBA
+
+// notes
+#define NOTE_OFF 0xE9
 
 typedef enum {
     WAIT_CMD = 0,

@@ -1,7 +1,7 @@
-#ifdef SIM
-#include "commands.h"
-#include <sim/sim_bench.h>
+#include "../src/commands.h"
+#include <platform/debug.h>
 #include <sim/sim_event.h>
+#include <sim/sim_testbench.h>
 #include <stdbool.h>
 
 static bool spi_free = true;
@@ -10,7 +10,13 @@ static uint8_t cmd = 0;
 static uint8_t param = 0;
 static int num_transmissions = 0;
 
-void sim_bench_run(uint32_t loop_num) {
+void sim_testbench_init(void) {
+    DEBUG_PRINTLN("testbench spi 0 start", DEBUG_LAYER_SIM);
+}
+
+void sim_testbench_run(uint32_t loop_num) {
+    DEBUG_PRINTLN("testbench spi 0 run", DEBUG_LAYER_SIM);
+
     if (spi_free) {
         spi_start_loop = loop_num;
         spi_free = false;
@@ -26,7 +32,7 @@ void sim_bench_run(uint32_t loop_num) {
         param = 3;
         break;
     case 2:
-        cmd = CMD_OCTAVE_OFFSET;
+        cmd = CMD_OCTAVE;
         param = -1;
         break;
     case 3:
@@ -69,4 +75,3 @@ void sim_bench_run(uint32_t loop_num) {
         break;
     }
 }
-#endif
