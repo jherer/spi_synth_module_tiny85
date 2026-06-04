@@ -38,9 +38,6 @@ static app_state_t app_state = {0}; // Zero-initialize the state struct
 
 typedef struct {
     volatile bool sleeping;
-    volatile bool enabled;
-    volatile int8_t notes[4];
-    volatile waveform_t waveforms[4];
     volatile int8_t octave;
     volatile uint8_t key;
 } cmd_state_t;
@@ -122,7 +119,6 @@ uint8_t process_param(uint8_t cmd, uint8_t param) {
         } else if (param == SPI_FALSE) {
 
             // awake here in ISR
-
             cmd_state.sleeping = false;
             return RESPONSE_PARAM_OK;
         }
@@ -130,10 +126,10 @@ uint8_t process_param(uint8_t cmd, uint8_t param) {
 
     case CMD_SYNTH_ENABLE:
         if (param == SPI_TRUE) {
-            cmd_state.enabled = true;
+            synth_enable();
             return RESPONSE_PARAM_OK;
         } else if (param == SPI_FALSE) {
-            cmd_state.enabled = false;
+            synth_disable();
             return RESPONSE_PARAM_OK;
         }
         return RESPONSE_PARAM_BAD;
@@ -155,66 +151,87 @@ uint8_t process_param(uint8_t cmd, uint8_t param) {
     case CMD_WAVE_ALL:
         waveform = get_waveform_from_param(param);
         if (waveform != WAVEFORM_INVALID) {
-            cmd_state.waveforms[0] = waveform;
-            cmd_state.waveforms[1] = waveform;
-            cmd_state.waveforms[2] = waveform;
-            cmd_state.waveforms[3] = waveform;
+            synth_set_channel_waveform(0, waveform);
+            synth_set_channel_waveform(1, waveform);
+            synth_set_channel_waveform(2, waveform);
+            synth_set_channel_waveform(3, waveform);
             return RESPONSE_PARAM_OK;
         }
         return RESPONSE_PARAM_BAD;
     case CMD_WAVE0:
         waveform = get_waveform_from_param(param);
         if (waveform != WAVEFORM_INVALID) {
-            cmd_state.waveforms[0] = waveform;
+            synth_set_channel_waveform(0, waveform);
             return RESPONSE_PARAM_OK;
         }
         return RESPONSE_PARAM_BAD;
     case CMD_WAVE1:
         waveform = get_waveform_from_param(param);
         if (waveform != WAVEFORM_INVALID) {
-            cmd_state.waveforms[1] = waveform;
+            synth_set_channel_waveform(1, waveform);
             return RESPONSE_PARAM_OK;
         }
         return RESPONSE_PARAM_BAD;
     case CMD_WAVE2:
         waveform = get_waveform_from_param(param);
         if (waveform != WAVEFORM_INVALID) {
-            cmd_state.waveforms[2] = waveform;
+            synth_set_channel_waveform(2, waveform);
             return RESPONSE_PARAM_OK;
         }
         return RESPONSE_PARAM_BAD;
     case CMD_WAVE3:
         waveform = get_waveform_from_param(param);
         if (waveform != WAVEFORM_INVALID) {
-            cmd_state.waveforms[3] = waveform;
+            synth_set_channel_waveform(3, waveform);
             return RESPONSE_PARAM_OK;
         }
         return RESPONSE_PARAM_BAD;
 
     case CMD_STEP0:
-        if (is_note_param_valid(param)) {
-            cmd_state.notes[0] = param;
+        if (param == NOTE_OFF) {
+            synth_channel_disable(0);
             return RESPONSE_PARAM_OK;
+        } else if (is_note_param_valid(param)) {
+            synth_set_channel_jump(0, step_to_freq(param, cmd_state.key, cmd_state.octave));
+            synth_channel_enable(0);
+            return RESPONSE_PARAM_OK;
+        } else {
+            return RESPONSE_PARAM_BAD;
         }
-        return RESPONSE_PARAM_BAD;
+
     case CMD_STEP1:
-        if (is_note_param_valid(param)) {
-            cmd_state.notes[1] = param;
+        if (param == NOTE_OFF) {
+            synth_channel_disable(1);
             return RESPONSE_PARAM_OK;
+        } else if (is_note_param_valid(param)) {
+            synth_set_channel_jump(1, step_to_freq(param, cmd_state.key, cmd_state.octave));
+            synth_channel_enable(1);
+            return RESPONSE_PARAM_OK;
+        } else {
+            return RESPONSE_PARAM_BAD;
         }
-        return RESPONSE_PARAM_BAD;
     case CMD_STEP2:
-        if (is_note_param_valid(param)) {
-            cmd_state.notes[2] = param;
+        if (param == NOTE_OFF) {
+            synth_channel_disable(2);
             return RESPONSE_PARAM_OK;
+        } else if (is_note_param_valid(param)) {
+            synth_set_channel_jump(2, step_to_freq(param, cmd_state.key, cmd_state.octave));
+            synth_channel_enable(2);
+            return RESPONSE_PARAM_OK;
+        } else {
+            return RESPONSE_PARAM_BAD;
         }
-        return RESPONSE_PARAM_BAD;
     case CMD_STEP3:
-        if (is_note_param_valid(param)) {
-            cmd_state.notes[3] = param;
+        if (param == NOTE_OFF) {
+            synth_channel_disable(3);
             return RESPONSE_PARAM_OK;
+        } else if (is_note_param_valid(param)) {
+            synth_set_channel_jump(3, step_to_freq(param, cmd_state.key, cmd_state.octave));
+            synth_channel_enable(3);
+            return RESPONSE_PARAM_OK;
+        } else {
+            return RESPONSE_PARAM_BAD;
         }
-        return RESPONSE_PARAM_BAD;
 
         // case CMD_MIDI_NUM0:
         // case CMD_MIDI_NUM1:
@@ -227,18 +244,6 @@ uint8_t process_param(uint8_t cmd, uint8_t param) {
         // }
     default:
         return RESPONSE_CMD_NOT_IMPLEMENTED;
-    }
-}
-
-uint8_t error_to_tx(error_code_t err) {
-    if (err != ERROR_OK) {
-        // If error, return it as a response at the end of command
-        return err;
-    } else {
-        // Return valid response if no error
-        // Since ERROR_OK is 0x00, this can lead to assuming no error when wire is disconnected
-        // It is better to return nonzero value
-        return RESPONSE_PARAM_OK;
     }
 }
 
@@ -262,35 +267,35 @@ uint8_t process_spi(uint8_t rx) {
             // Preload acknowledgement (ACK) and await next transaction if command valid
             app_state.spi_state = WAIT_PARAM;
             return RESPONSE_ACK;
-
-        } else {
-            // Preload negative acknowledgement (NACK) and await next transactioin
-            app_state.spi_state = WAIT_NACK;
-            return RESPONSE_NACK;
+            // return rx;
         }
+        // Preload negative acknowledgement (NACK) and await next transactioin
+        app_state.spi_state = WAIT_NACK;
+        return RESPONSE_NACK;
+        // return rx;
 
     case WAIT_NACK:
         app_state.spi_state = WAIT_RESPONSE; // after NACK sent, run dummy response (keeps)
-        return 0x00;
+        return 0xdc;
+        // return rx;
 
     case WAIT_PARAM:
         // preload response for next transaction
         response = process_param(app_state.last_cmd, rx);
         app_state.spi_state = WAIT_RESPONSE;
         app_state.last_param = rx;
-
-        if (response == RESPONSE_PARAM_OK) {
-            app_state.process_now = true; // If valid, start processing command in main
-        }
-        return error_to_tx(response);
+        return response;
+        // return rx;
 
     case WAIT_RESPONSE:
         // master does dummy write to read this peripheral's response
         app_state.spi_state = WAIT_CMD;
-        return 0x00; // preload dummy for next command
+        return 0xdd; // preload dummy for next command
+        // return rx;
 
     default:
-        return 0x00;
+        return 0xdb;
+        // return rx;
     }
 }
 
@@ -301,6 +306,7 @@ void cs_callback() {
     bool cs = gpio_read(&app_state.cs);
     if (!cs && app_state.last_cs) {
         // Falling edge
+        app_state.spi_state = WAIT_CMD;
         if (!app_state.spi_isr_enabled) {
             // gpio_toggle(&state.pwm_out);
             app_state.spi_isr_enabled = true;
@@ -310,6 +316,7 @@ void cs_callback() {
     }
     if (cs && !app_state.last_cs) {
         // Rising edge
+        // app_state.spi_state = WAIT_CMD;
         spi_peripheral_clear();
     }
     app_state.last_cs = cs;
@@ -318,15 +325,12 @@ void cs_callback() {
 error_code_t app_init(void) {
     // Configure drivers and services here
     DEBUG_PRINTLN("SYNTH", DEBUG_LAYER_APP);
-
-    app_state.last_cs = true;
     app_state.spi_state = WAIT_CMD;
-
+    app_state.last_cs = true;
     ASSERT_OK(gpio_create(&app_state.mosi, GPIO_B0, GPIO_MODE_INPUT));
     ASSERT_OK(gpio_create(&app_state.miso, GPIO_B1, GPIO_MODE_OUTPUT));
     ASSERT_OK(gpio_create(&app_state.clk, GPIO_B2, GPIO_MODE_INPUT));
     ASSERT_OK(gpio_create(&app_state.cs, CS_PIN, GPIO_MODE_INPUT_PULLUP));
-    ASSERT_OK(synth_init());
     ASSERT_OK(spi_peripheral_init(SPI_SAMPLE_EDGE_FALLING));
     ASSERT_OK(spi_peripheral_set_process_callback(process_spi));
     ASSERT_OK(spi_peripheral_enable_interrupt());
@@ -336,68 +340,27 @@ error_code_t app_init(void) {
     ASSERT_OK(pcint_enable_pin(CS_PIN));
     ASSERT_OK(pcint_enable_interrupts());
 
-    // ASSERT_OK(synth_enable());
+    ASSERT_OK(synth_init());
     ASSERT_OK(synth_enable());
+
+    ASSERT_OK(synth_channel_disable(0));
+    ASSERT_OK(synth_channel_disable(1));
+    ASSERT_OK(synth_channel_disable(2));
+    ASSERT_OK(synth_channel_disable(3));
     ASSERT_OK(synth_set_channel_waveform(0, WAVEFORM_TRI));
+    ASSERT_OK(synth_set_channel_waveform(1, WAVEFORM_TRI));
+    ASSERT_OK(synth_set_channel_waveform(2, WAVEFORM_TRI));
+    ASSERT_OK(synth_set_channel_waveform(3, WAVEFORM_TRI));
     ASSERT_OK(synth_set_channel_jump(0, 440));
     ASSERT_OK(synth_set_channel_jump(1, 880));
     ASSERT_OK(synth_set_channel_jump(2, 1320));
     ASSERT_OK(synth_set_channel_jump(3, 1100));
+
     interrupt_enable();
     return ERROR_OK;
 }
 
-// uint8_t update_freq(uint8_t index) {
-//     uint16_t freq = step_to_freq(app_state.notes[index], state.key, state.octave);
-//     DEBUG_PRINTLN_DEC("Freq", freq, DEBUG_LAYER_APP);
-//     return synth_set_jump(index, freq);
-// }
-
 error_code_t app_run(void) {
     // Run the main loop of the program here
-    if (app_state.process_now) {
-        // if (true) {
-
-        if (cmd_state.sleeping != last_cmd_state.sleeping) {
-            if (cmd_state.sleeping) {
-                // sleep
-            } else {
-                // unsleep
-                // you can't actually unsleep in main, it has to be in the interrupt
-                // because it returns to sleep when interrupt ends
-                // so you may not need this condition
-            }
-        }
-
-        if (cmd_state.enabled != last_cmd_state.enabled) {
-            if (cmd_state.enabled) {
-                synth_enable();
-            } else {
-                synth_disable();
-            }
-        }
-
-        for (int i = 0; i < NUM_FREQ_CHANNELS; i++) {
-
-            if (cmd_state.notes[i] != last_cmd_state.notes[i] || cmd_state.octave != last_cmd_state.octave || cmd_state.key != last_cmd_state.key) {
-
-                if (cmd_state.notes[i] == NOTE_OFF && last_cmd_state.notes[i] != NOTE_OFF) {
-                    synth_channel_disable(i);
-                }
-                synth_set_channel_jump(i, step_to_freq(cmd_state.notes[i], cmd_state.key, cmd_state.octave));
-
-                if (cmd_state.notes[i] != NOTE_OFF && last_cmd_state.notes[i] == NOTE_OFF) {
-                    synth_channel_enable(i);
-                }
-            }
-
-            if (cmd_state.waveforms[i] != last_cmd_state.waveforms[i]) {
-                synth_set_channel_waveform(i, cmd_state.waveforms[i]);
-            }
-        }
-
-        app_state.process_now = false;
-        last_cmd_state = cmd_state;
-    }
     return ERROR_OK;
 }

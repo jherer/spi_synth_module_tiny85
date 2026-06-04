@@ -17,19 +17,17 @@ const uint8_t major_steps[7][4] = {
 };
 
 uint16_t step_to_freq(int8_t scale_step, uint8_t key, int8_t octave_offset) {
-    int8_t note = key + scale_step;
     int8_t octave = ((int8_t)octave_offset);
 
-    while (scale_step > 12) {
-        note -= 12;
+    while (scale_step >= 12) {
+        scale_step -= 12;
         octave++;
     }
     while (scale_step < 0) {
-        note += 12;
+        scale_step += 12;
         octave--;
     }
-
-    uint16_t freq = step_freqs[note];
+    uint16_t freq = step_freqs[key + scale_step];
 
     // Multiply or divide by 2 based on number of octaves
     if (octave > 0) {
